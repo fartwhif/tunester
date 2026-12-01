@@ -64,6 +64,8 @@ LLM_STORE = "llm"
 
 _ENABLED: ContextVar[bool] = ContextVar("tunester_lookups_enabled",
                                         default=True)
+_RECORDS: ContextVar[list | None] = ContextVar(
+    "tunester_lookups_records", default=None)
 
 
 @contextlib.contextmanager
@@ -80,6 +82,25 @@ def enabled_scope(on: bool):
         yield
     finally:
         _ENABLED.reset(token)
+
+
+@contextlib.contextmanager
+def record_scope(sink: list):
+    """Collect every answer lookup made inside this block into `sink`.
+
+    `pipeline` opens a scope around one candidate's verification (and around
+    a delivery-cache read), so the attempt ledger can say WHICH verdicts in it
+    were served from this store and how old each stored answer is - the
+    difference between "the fingerprint says live take" and "the fingerprint
+    said live take on 2026-11-18 and nobody has asked again since", which is
+    what an operator needs in order to judge a rejection they are being asked
+    to overrule. No sink active (every ordinary run, every other thread) costs
+    one ContextVar read per lookup and allocates nothing."""
+    token = _RECORDS.set(sink)
+    try:
+        yield sink
+    finally:
+        _RECORDS.reset(token)
 
 
 def cache_root() -> Path:
@@ -129,17 +150,66 @@ def key(*parts: object) -> str:
         "\x1f".join(p if isinstance(p, str) else str(p)
                     for p in parts).encode("utf-8")).hexdigest()
 
-def get(sub: str, entry: str, ttl: float | None) -> bytes | None:
-    """Payload of a live cached answer, or None on miss/expiry/disabled.
 
-    A DEAD entry is UNLINKED, not just ignored: `put` never overwrites a
-    published blob, so a record that cannot be honored - expired, written
-    under another TTL, or whose blob/sidecar pair is torn (a run killed
-    between the two publishes) - would otherwise block its own refresh
-    forever, silently, for the rest of the store's life. A cache problem
-    must never fail a tune; it may only cost the fetch it was to save."""
+def report(sub: str, entry: str, state: str, ttl: float | None = None,
+           kind: str = "", source: str = "", saved: float | None = None,
+           size: int = 0) -> dict:
+    """INFO for one answer lookup, appended to the active `record_scope` sink.
+
+    `age` is how long this box has held the answer (`saved`, the sidecar's
+    stamp), `source` where it came from, so a recorded verdict carries its own
+    provenance: the same bytes on this disk, from that service, answered on
+    that day. That is what an operator needs before overruling a rejection -
+    "the fingerprint said live take" and "the fingerprint said live take on
+    2026-11-18, and nothing has asked it since" are different claims. `state`
+    is the caller's conclusion, so the record says whether this run ASKED the
+    service (fresh / unanswered) or READ the disk (hit)."""
+    try:
+        when = float(saved or 0)
+    except (TypeError, ValueError):
+        when = 0.0
+    info = {
+        "state": state,
+        "kind": kind,
+        "source": source,
+        "store": sub,
+        "key": entry,
+        "saved": when or None,
+        "age": round(time.time() - when, 1) if when else None,
+        "ttl": ttl,
+        "bytes": size,
+    }
+    sink = _RECORDS.get()
+    if sink is not None:
+        sink.append(info)
+    return info
+
+
+def _sidecar_info(meta) -> tuple[str, str, float | None]:
+    """(kind, source, saved) of one sidecar, tolerating a missing/garbage field:
+    an INFO line must never be the reason a lookup failed."""
+    meta = meta if isinstance(meta, dict) else {}
+    try:
+        saved = float(meta.get("saved", 0)) or None
+    except (TypeError, ValueError):
+        saved = None
+    return (str(meta.get("kind") or ""), str(meta.get("source") or ""), saved)
+
+
+def get_entry(sub: str, entry: str, ttl: float | None,
+              kind_hint: str = "") -> tuple[bytes | None, dict]:
+    """(payload, INFO) of one cached answer; INFO says WHY there is no payload.
+
+    `INFO["state"]` is "hit", "miss" (nothing stored under this key),
+    "expired", "stale-ttl" (written under another TTL than the one in force),
+    "torn" (no sidecar, or one that is not JSON) or "off" (the store or this
+    kind is disabled). The read, the drop rules and the LRU touch are exactly
+    `get`'s, because a DEAD entry must be unlinked and not merely ignored -
+    see `get`. The state is the new part: it is what lets a caller record where
+    a verdict came from (`record_scope`), and a cache problem may still only
+    cost the fetch it was to save, never fail a tune."""
     if ttl == 0 or not _ENABLED.get():
-        return None  # store off: never read, never delete
+        return None, report(sub, entry, "off", ttl, kind=kind_hint)
     d = cache_root() / sub
     blob, side = d / f"{entry}.bin", d / f"{entry}.json"
     try:
@@ -147,30 +217,40 @@ def get(sub: str, entry: str, ttl: float | None) -> bytes | None:
         meta = json.loads(side.read_text())
     except OSError:
         _drop(d, entry)  # missing or torn pair: let it be fetched again
-        return None
+        return None, report(sub, entry, "miss", ttl, kind=kind_hint)
     except ValueError:
         _drop(d, entry)  # sidecar is not JSON any more
-        return None
+        return None, report(sub, entry, "torn", ttl, kind=kind_hint)
+    kind, source, saved = _sidecar_info(meta)
     if not isinstance(meta, dict):
         _drop(d, entry)
-        return None
+        return None, report(sub, entry, "torn", ttl, kind=kind_hint)
     if meta.get("ttl") != (None if ttl is None else ttl):
         _drop(d, entry)  # written under another TTL: refresh
-        return None
+        return None, report(sub, entry, "stale-ttl", ttl, kind=kind,
+                            source=source, saved=saved, size=len(payload))
     if ttl is not None:
-        try:
-            saved = float(meta.get("saved", 0))
-        except (TypeError, ValueError):
-            saved = 0.0
-        if time.time() - saved > ttl:
+        when = saved or 0.0
+        if time.time() - when > ttl:
             _drop(d, entry)
-            return None
+            return None, report(sub, entry, "expired", ttl, kind=kind,
+                                source=source, saved=saved, size=len(payload))
     try:  # a hit refreshes the entry: LRU keeps what is used
         os.utime(blob, None)
         os.utime(side, None)
     except OSError:
         pass
-    return payload
+    return payload, report(sub, entry, "hit", ttl, kind=kind, source=source,
+                           saved=saved, size=len(payload))
+
+
+def get(sub: str, entry: str, ttl: float | None) -> bytes | None:
+    """Payload of a live cached answer, or None on miss/expiry/disabled.
+
+    `get_entry`'s payload half, for callers that do not care WHY there was no
+    answer; the drop-on-dead-entry behaviour and the `record_scope` report are
+    there, so this stays the same call it always was."""
+    return get_entry(sub, entry, ttl)[0]
 
 
 def put(sub: str, entry: str, kind: str, source: str, payload: bytes,
@@ -251,15 +331,25 @@ def cached(kind: str, key_parts: tuple[str, ...], fetch, log,
     `fetch()` runs ONLY on a miss and returns the response bytes; a None
     (the call failed) publishes nothing. This is the entry point the service
     wrappers use, so the TTL rules, the publish rules and the hit log line
-    exist once."""
+    exist once.
+
+    Under `record_scope` every answer is reported with its provenance, which
+    is what makes a recorded verdict reviewable: "hit" (these bytes came off
+    this disk, from `service`, answered `age` ago) is emitted by `get_entry`;
+    "fresh" is emitted here for a reply this call actually fetched, and
+    "unanswered" when the service did not answer at all - the state that
+    makes a downstream "gate skipped" verdict honest rather than mysterious."""
     ttl = lookup_ttl(kind)
     entry = key(*key_parts)
-    got = get(sub, entry, ttl)
+    got, _info = get_entry(sub, entry, ttl, kind)
     if got is not None:
         log(f"        lookup cache hit ({kind})")
         return True, got
     payload = fetch()
     if payload is None:
+        report(sub, entry, "unanswered", ttl, kind=kind, source=source)
         return False, None
     put(sub, entry, kind, source, payload, ttl, log)
+    report(sub, entry, "fresh", ttl, kind=kind, source=source,
+           saved=time.time(), size=len(payload))
     return False, payload

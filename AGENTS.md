@@ -189,6 +189,144 @@ MusicBrainz's published budget, and a cache hit is no request at all — so a tu
 whose album + `cd_year` + duration answers are all on disk takes zero seconds of
 forced sleep, while genuine misses are still spaced and retried exactly as before.
 
+## Attempt ledger: what a tune tried (2026-12-01)
+
+The log a tune prints says which copy it delivered and quotes the rejection of
+the ones it refused **while it prints** — after that the reasons are gone, so an
+owner who disagrees with a veto has nothing to go on: not what the refused copy's
+length was measured against, not what the fingerprint answered, not whether that
+answer came from a service or from a 13-day-old file on this disk. The ledger is
+the same facts kept on disk per song, and `web.py` serves them plus the bytes
+themselves so a person can listen and overrule.
+
+**It is an operator's log, not a signal.** Nothing in the pipeline reads it back:
+`_tune` does not consult it, the search order does not change because of it, a
+rejection recorded in it does not make the next run skip that release. **Every tune
+of a name REPLACES that name's ledger** (`_attempts_write` uses `os.replace`, where
+`_cache_write` deliberately refuses to overwrite a media blob) — it always
+describes the LAST run, which is exactly the run whose log the owner was reading.
+A future design that made a decision depend on it would have to say so here.
+
+- `attempts/<song key>.bin` — the ledger, keyed by `_delivery_key(target)`, i.e.
+  the SAME key the delivery store uses for that song (`sha1` of the normalized
+  artist/title/year identity). Payload: `key/artist/title/year/album/anchor`,
+  `raw` (the string the run was asked with), `started/finished`, `outcome`
+  (`delivered|failed`) + `error`, the run-level `answers`, and `attempts[]`
+  capped at `ATTEMPTS_CAP` (`TUNESTER_ATTEMPTS`, default 40). The cap is a safety
+  valve only — nothing reads the ledger, so lowering it cannot change a verdict.
+- `attempts/names/<sha1>.bin` — `{"raw","key"}`: the **raw-query index**. A
+  library row for a track the tuner FAILED on holds the dirty upload name it was
+  tuned as ("… Track 9. "My Own Summer" Deftones"), which may have resolved to a
+  differently-spelled identity; indexing the raw string as well means the panel
+  finds its evidence with the name it already has. `attempts_for(name)` tries the
+  raw index first, then the identity the name parses to (`_identity_of`:
+  `_unwrap_junk` + `_requested_artist` / `_requested_title`, **no network** — a
+  panel polling every few seconds must not pay an LLM or MusicBrainz call, so a
+  name that will not parse without them simply has no identity key and is answered
+  by the raw index). A name with no ledger is `None`, reported as
+  `found: false` plus the name asked, never as an empty box.
+- Both live under the cache root, so `_cache_evict` (which walks every `*.bin`
+  under the root and pairs each with its `.json`) bounds them against
+  `TUNESTER_CACHE_MAX_MB`: a ledger is dropped together with the source blobs it
+  names, which is why the panel must treat "not cached" and "no record" as normal
+  answers. The name index is written with `evict=False` (a few hundred bytes, and
+  the ledger write beside it already bounded the store).
+- `_ledger_read` has its own reader instead of `_cache_read`: `_cache_read`
+  refuses blobs under 1 KB, most ledgers are under 1 KB, and a log entry has no
+  freshness contract to enforce (no expiry, no TTL to invalidate against).
+- A `--no-cache` run publishes nothing, so its ledger says `bytes: null` for
+  every attempt: the record of what happened still exists, the audio to audition
+  does not, and "Use this" is not offered on those rows.
+- One row per release the run FETCHED (`_try_candidates` notes it on every exit
+  path): `source/uploader/title/url/release/posted` (what it was offered as),
+  `file` (the per-file name the QC gate actually judged — the one the model saw in
+  its prompt, not the release title), `store` (`source`, or `delivery` for a cache
+  hit), `result` (`delivered | rejected | failed`), `gate`, `why`, `key/bytes/ext`
+  (`_source_facts`: the key the source store holds those bytes under, and their
+  size here), `duration` + `anchor` + `anchor_from` (what was measured, what it was
+  measured against, and which service supplied that number), `acoustid` and `llm`
+  (the two content verdicts), `answers` (`_answers_brief`: the last 24 provenance
+  rows of the lookups THAT candidate's verification made, key hash dropped).
+- `gate` and `why` come from the last gate a copy reached, ON A PASS TOO: a row
+  delivered by the fingerprint overrule says `gate: "acoustid"` and quotes the
+  "fingerprint + studio-anchor length confirm the studio recording; LLM 'live' veto
+  overruled" note, so the row a person would second-guess is the row that says what
+  it was judged on. `gate: "llm"` with `why: null` is a copy the version gate
+  accepted on its own merits.
+
+Verified offline (t8, 79 checks, 0 failures): the REAL `_tune` / `_try_candidates`
+/ `verify_download` / `apply_cached` against a stubbed world (no network, no ffmpeg
+— `probe`, `transcode`, `check_output`, the sources and the LLM stubbed, MusicBrainz
+and AcoustID answers served THROUGH the real `lookups` store so the provenance rows
+are the shipped code's own output) proves: a ledger exists under
+`_delivery_key(target)` and describes only the last run; every fetched release is a
+row naming its file/blob/gate/why, its blob key equal to the `_cache_key(url, file)`
+the source store actually published under; a skipped fingerprint records `null`, not
+a pass; a rejection quotes both lengths and names where the anchor came from;
+per-candidate provenance is nested (the run's MusicBrainz lookups never leak into a
+candidate's rows, nor the reverse); `attempts_for` resolves the raw name, a typed
+year name and a dirty tracklist name with ZERO services asked (proven by making the
+one network helper, `_mb_confirm_title`, raise); `apply_cached` delivers a refused
+copy, writes NOTHING to `deliveries/`, and refuses a blob the ledger does not name,
+a song key with no ledger, and a blob the cache dropped; a `--no-cache` run records
+verdicts with `bytes: null`; a cache hit yields exactly one `store: "delivery"` row
+whose `key` IS the song key; rows are capped to the LAST `ATTEMPTS_CAP` tried; and a
+ledger write that raises never fails the tune.
+
+### Answer provenance (`lookups.record_scope` / `lookups.report`)
+
+Every `lookups` read now returns `(payload, INFO)` (`get_entry`; `get` is
+`get_entry(...)[0]`), and INFO's `state` is why there is no payload when that is
+the answer: `hit` / `miss` / `torn` / `stale-ttl` / `expired` / `off`, plus
+`fresh` / `unanswered` for a call `cached()` made (a service that did not answer
+publishes nothing, so its record says the run asked and got nothing — that is a
+reason a gate was skipped, and it belongs in the ledger). `record_scope(sink)` is a
+context manager that appends every such INFO to `sink`; no sink active — every
+ordinary run, every other thread — costs one ContextVar read and allocates
+nothing.
+
+`_tune` opens a run-level scope around everything that is NOT a candidate's
+verification (discovery, each source's search, the compilation and manifest
+fallbacks) and `verify_download`'s caller opens a **nested** scope per candidate,
+so a fingerprint verdict's provenance is attached to the release it judged rather
+than to a pile of run-wide lookups whose subject is guesswork. `verify_download`
+takes a `facts` dict and fills `duration`, `anchor`, `anchor_from`, `acoustid`
+(`_acoustid_brief`: `best/nrecs/top/matched`, `None` = the gate was SKIPPED, which
+is not the same as passed) and `llm` — on the reject paths too, because the facts
+that rejected a copy are the whole point of the record. A delivery-store hit gets a
+synthetic row (`store: "delivery"`, `gate: "cache"`) carrying this hit's own
+re-check provenance, so a tuned track's panel shows the copy that is in the store
+and the day its identification was answered, not just "cached".
+
+### Audition: `/api/source/<key>` and `/api/delivery/<key>`
+
+Serve the **original cached bytes** whole, honoring one `Range` (single
+`bytes=a-b`, `bytes=-N`, else 416 → 206 + `Content-Range` + `Accept-Ranges`),
+`Content-Disposition: inline` named by the sidecar's stored source name
+(`_blob_name`). Not a re-encode: judging a "this is the live take" veto on
+somebody else's transcoding would be judging a different recording, and the Range
+support is what makes a 60 MB FLAC album pluck listenable from anywhere in it.
+`SOURCE_TYPES` maps the extension to a type a browser can play, and a container it
+cannot play downloads — also a way to inspect what a gate rejected.
+
+### Override: `/api/apply` → `pipeline.apply_cached`
+
+A job (`kind: "apply"`, `key` + `source` validated 40-hex), because a search is
+minutes and even a human-approved re-encode of a cached pluck is a minute of ffmpeg
+plus a full-decode check — the same POST → poll `/api/job/<id>` → `/api/dl/<id>`
+contract a client already has. `key` is the ledger's song key and `source` one
+attempt's blob key; **both are re-read from the ledger** (`attempts_by_key`) and
+the source must be a release the recorded run actually attempted, so this is not a
+general "encode any blob" endpoint and a stale panel cannot deliver another song's
+audio. What `apply_cached` replaces is exactly the search and the version gates:
+the probe, the transcode and `check_output` still run (the file a human picked must
+still meet the delivery spec), and the **delivery store is not written** — the
+tuner keeps its own verdict, so the next automatic tune of that name re-decides on
+its own evidence and a manual pick never quietly changes what the pipeline would do
+next time; re-applying the same copy costs one ffmpeg pass and no fetch. Its
+`Result.gate` is `"manual"`, which is what tells a reader the file was chosen by a
+person. `/api/jobs` reports `kind` so a queue shows a pick next to a search.
+
 ## Fingerprint re-verification (2026-11-11)
 The AcoustID gate used to run only on fresh downloads, so it had three
 blind spots found while auditing the Oingo Boingo / Blink-182 deliveries:
@@ -1172,7 +1310,7 @@ ranking runs on the EXTRACTED tree, so these names are layout-only.
 
 ## Deploy (any code change)
 ```
-python3 -m py_compile pipeline.py sources.py llm.py app.py
+python3 -m py_compile pipeline.py sources.py llm.py lookups.py web.py app.py
 docker compose build -q   # "buildx isn't installed" warning = ignore
 docker compose up -d --force-recreate
 ```

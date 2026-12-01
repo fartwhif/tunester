@@ -56,6 +56,18 @@ CACHE_DEFAULT = Path(os.environ.get("TUNESTER_CACHE")
                      or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
                      / "tunester")
 CACHE_MAX_BYTES = int(os.environ.get("TUNESTER_CACHE_MAX_MB", "30720")) * 1024 * 1024
+
+# The attempt ledger (`ATTEMPTS_SUB`, below `_delivery_put`) records what one
+# tune FETCHED for a song and which gate decided each candidate. It is bookkeep-
+# ing for a human, not a fourth store of verdicts - nothing in the pipeline ever
+# reads it back - so `ATTEMPTS_CAP` is only a safety valve: a run attempts at
+# most TRIALS_PER_SOURCE releases per source plus the compilation browse and the
+# manifest sweep, i.e. a few hundred rows' worth of a few hundred bytes each.
+ATTEMPTS_SUB = "attempts"
+NAME_SUB = "attempts/names"  # raw query -> song key: the ledger must be findable
+                             # by the dirty name a library row actually holds,
+                             # not only by the identity discovery made of it
+ATTEMPTS_CAP = max(8, int(os.environ.get("TUNESTER_ATTEMPTS", "40")))
 TRIALS_PER_SOURCE = int(os.environ.get("TUNESTER_TRIALS", "5"))
 DOWNLOAD_TIMEOUT = int(os.environ.get("TUNESTER_DOWNLOAD_TIMEOUT", "900"))
 
@@ -1721,6 +1733,339 @@ def _delivery_put(path: Path, target: Target, source: str, url: str,
     return False
 
 
+
+# --- Attempt ledger: what a run fetched, and what each gate said -------------
+# The tuner's reasoning is invisible to the person whose library it rewrites: a
+# fixup row says "no usable file", not which releases were fetched, who uploaded
+# them, or whether the copy they would have chosen died at a 99% fingerprint or
+# at a length anchor off by twenty seconds. This is that record: one JSON entry
+# per SONG IDENTITY (the delivery store's own key, `_delivery_key`), holding every
+# candidate the run fetched with the gate and reason that decided it, the key its
+# source bytes are cached under (so a human can listen to exactly those bytes),
+# and the answer-store provenance of the verdicts that judged them
+# (`lookups.record_scope`) - the difference between "the fingerprint says live
+# take" and "the fingerprint said live take on 2026-11-18 and nobody has asked it
+# since", which is what a rejection needs in front of it before a human can
+# overrule one. Written by every tune, including the runs that deliver nothing
+# (those are exactly the ones a human has to read) and OVERWRITTEN by each,
+# because it is an operator's log: it always describes the LAST run of that name,
+# and never feeds a decision back into one.
+
+
+def _acoustid_brief(ident: dict | None) -> dict | None:
+    """One fingerprint verdict in ledger shape; None = the gate was skipped
+    (no key, no fpcalc, or the service did not answer) rather than passed."""
+    if ident is None:
+        return None
+    matched = ident["matched"]
+    return {"best": round(float(ident["best"]), 4),
+            "nrecs": int(ident["nrecs"]), "top": ident["top"],
+            "matched": None if not matched else
+            [matched[0], matched[1], matched[2], round(float(matched[3]), 4)]}
+
+
+def _blob_in(sub: str, key: str) -> tuple[Path, dict] | None:
+    """(blob, sidecar) of one cache entry, or None when it is absent or torn."""
+    d = _cache_dir(sub, print)
+    if d is None:
+        return None
+    return _cache_read(d, key)
+
+
+def source_blob(key: str) -> tuple[Path, dict] | None:
+    """The cached SOURCE bytes one candidate was made from, for auditioning.
+    `_cache_read`'s rules, so a torn or stub entry is simply not offered."""
+    return _blob_in("sources", key)
+
+
+def delivery_blob(key: str) -> tuple[Path, dict] | None:
+    """The stored DELIVERY (the finished MP3) of one song key: what a cache-hit
+    run hands back, which is the thing to audition for a `gate: "cache"` row."""
+    return _blob_in("deliveries", key)
+
+
+def _source_facts(cand: Candidate, fname: str) -> dict:
+    """Ledger fields naming one candidate's source bytes: the key the source
+    store holds (or would have held) them under, plus size and extension when
+    this box still has them. `bytes` None means there is nothing to audition -
+    a `--no-cache` run published nothing."""
+    out = {"key": _cache_key(cand.url, fname), "bytes": None, "ext": ""}
+    got = source_blob(out["key"])
+    if got is not None:
+        out["bytes"] = got[0].stat().st_size
+        out["ext"] = str(got[1].get("ext") or "")
+    return out
+
+
+def _answers_brief(rows: list) -> list:
+    """Recorded lookups trimmed to what an operator reads (see `lookups.report`):
+    which service answered, whether this run ASKED it or READ the disk, and how
+    long the answer has been sitting here. The key hash is dropped - store + kind
+    already say what was asked, and a hash is not readable."""
+    return [{k: info.get(k) for k in ("state", "kind", "source", "store",
+                                      "saved", "age", "bytes")}
+            for info in rows[-24:]]
+
+
+def _ledger_read(d: Path, key: str) -> dict | None:
+    """Parse one ledger payload, or None when absent, torn or not an object.
+    `_cache_read` is the wrong reader here: it refuses blobs under a kilobyte,
+    which most attempt ledgers are, and a log entry has no freshness contract to
+    enforce (no expiry, no TTL to invalidate against)."""
+    try:
+        got = json.loads((d / f"{key}.bin").read_bytes())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def _ledger_key_ok(key: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{40}", key or ""))
+
+
+def attempts_by_key(key: str) -> dict | None:
+    """The attempt ledger stored under one exact song key, or None."""
+    if not _ledger_key_ok(key):
+        return None
+    d = _cache_dir(ATTEMPTS_SUB, print)
+    return None if d is None else _ledger_read(d, key)
+
+
+def _identity_of(name: str) -> Target | None:
+    """The Target an explicit "Artist - Title (YEAR)" query parses to, using the
+    SAME pin rules `discover` applies (wrapper junk out of any bracket family,
+    quoted-listing cores, a repeated artist prefix) but WITHOUT discovery: no
+    LLM, no MusicBrainz, no network. None for a free-form description, where
+    only the LLM knows who the artist is."""
+    unwrapped, year = _unwrap_junk(name)
+    artist, title = _requested_artist(unwrapped), _requested_title(unwrapped)
+    if not artist or not title:
+        return None
+    return Target(artist, title, year=year)
+
+
+def attempts_for(name: str) -> dict | None:
+    """The attempt ledger for one song NAME, or None when no tune has ever
+    recorded evidence under it.
+
+    Two cheap lookups and no discovery, because a library panel polls this:
+    first the raw-query index - the exact string a tune was run with, which is
+    what a library row holds for a track the tuner FAILED on - then the identity
+    the typed name parses to, for a row the tuner already renamed to its own
+    canonical spelling. A name that resolved to a differently spelled identity is
+    therefore found by the string the library holds rather than by a guess at
+    what discovery made of it. Never raises: "no evidence recorded for this name"
+    is itself an answer the panel has to show."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    keys: list[str] = []
+    dn = _cache_dir(NAME_SUB, print)
+    if dn is not None:
+        hit = _ledger_read(dn, hashlib.sha1(_norm(name).encode("utf-8")).hexdigest())
+        if hit and isinstance(hit.get("key"), str) and _ledger_key_ok(hit["key"]):
+            keys.append(hit["key"])
+    ident = _identity_of(name)
+    if ident is not None:
+        k2 = _delivery_key(ident)
+        if k2 not in keys:
+            keys.append(k2)
+    d = _cache_dir(ATTEMPTS_SUB, print)
+    if d is None:
+        return None
+    for k in keys:
+        got = _ledger_read(d, k)
+        if got is not None:
+            return got
+    return None
+
+
+def _attempts_write(d: Path, key: str, payload: bytes, meta: dict, log,
+                    evict: bool = True) -> bool:
+    """Publish one ledger entry, replacing the previous run's.
+
+    `_cache_write` is deliberately NOT reused: it never overwrites a published
+    blob, which is right for audio nobody may silently change and wrong for a log
+    that must describe the LAST run. The same discipline, though - temp file in
+    place, then `os.replace` - so a reader never sees a half-written ledger and a
+    failed write leaves the old entry intact."""
+    blob, side = d / f"{key}.bin", d / f"{key}.json"
+    tmp_blob = tmp_side = None
+    try:
+        fd, tmp_blob = tempfile.mkstemp(dir=str(d), prefix=key + ".",
+                                        suffix=".blob.part")
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        os.chmod(tmp_blob, 0o644)
+        fd, tmp_side = tempfile.mkstemp(dir=str(d), prefix=key + ".",
+                                        suffix=".json.part")
+        with os.fdopen(fd, "w") as f:
+            json.dump(meta, f)
+        os.replace(tmp_blob, blob)
+        tmp_blob = None
+        os.replace(tmp_side, side)
+        tmp_side = None
+    except OSError as e:
+        log(f"        attempt ledger write failed: {e}")
+        for stray in (tmp_blob, tmp_side):
+            if stray:
+                try:
+                    os.unlink(stray)
+                except OSError:
+                    pass
+        return False
+    if evict:
+        _cache_evict(log)
+    return True
+
+
+@dataclass
+class RunLog:
+    """What one tune tried, collected as it went (see `_attempts_put`).
+
+    `answers` is the run-level answer-store sink, open around everything that is
+    NOT a candidate's verification (discovery, each source's search, the
+    compilation and manifest fallbacks); each candidate run opens a nested sink of
+    its own, so the provenance of a fingerprint verdict is attached to the release
+    it judged and not to the run. `target` is filled by `_tune` once discovery has
+    an identity to key the ledger by; a run that fails before then has nothing to
+    record it under, and records nothing."""
+    raw: str
+    started: float
+    attempts: list = field(default_factory=list)
+    answers: list = field(default_factory=list)
+    target: Target | None = None
+
+    def note(self, row: dict, cand: Candidate, answers: list, result: str,
+             gate: str, why: str) -> None:
+        """Finish one candidate's ledger row (what it was, what was cached of it,
+        which verdicts inside it came from the answer store) and append it."""
+        row.update({"result": result, "gate": gate, "why": why or None})
+        row.update(_source_facts(cand, str(row.get("file") or "")))
+        row["answers"] = _answers_brief(answers)
+        self.attempts.append(row)
+
+    def record(self, outcome: str, error: str, log) -> None:
+        """Write this run's ledger. Never raises: a tune that delivered (or
+        already failed honestly) is not undone by its own log entry."""
+        if self.target is None:
+            return
+        try:
+            _attempts_put(self.target, self.raw, self.attempts, self.answers,
+                          self.started, outcome, error, log)
+        except Exception as e:  # a log must not be the reason a run throws
+            log(f"        attempt ledger failed: {e}")
+
+
+def _attempts_put(target: Target, raw: str, attempts: list, answers: list,
+                  started: float, outcome: str, error: str, log) -> None:
+    d = _cache_dir(ATTEMPTS_SUB, log)
+    if d is None:
+        return
+    key = _delivery_key(target)
+    now = time.time()
+    payload = {
+        "key": key,
+        "artist": target.artist, "title": target.title,
+        "year": str(target.cd_year or target.year or ""),
+        "album": target.album, "anchor": target.mb_duration or None,
+        "raw": raw,
+        "started": started, "finished": now,
+        "outcome": outcome, "error": error or None,
+        "answers": _answers_brief(answers),
+        "attempts": attempts[-ATTEMPTS_CAP:],
+    }
+    if not _attempts_write(d, key, json.dumps(payload).encode("utf-8"),
+                           {"kind": "attempts", "ttl": None,
+                            "source": f"{target.artist} - {target.title}",
+                            "saved": now}, log):
+        return
+    # The panel asks with the NAME its own row holds. For a track the tuner
+    # failed on that is the dirty upload name the tune was sent as, which may
+    # have resolved to a differently spelled identity - so the ledger is indexed
+    # by the raw query too. No eviction pass for the index: it is a few hundred
+    # bytes per name and the ledger write above already bounded the store.
+    dn = _cache_dir(NAME_SUB, log)
+    if dn is not None and _norm(raw):
+        nkey = hashlib.sha1(_norm(raw).encode("utf-8")).hexdigest()
+        _attempts_write(dn, nkey,
+                        json.dumps({"raw": raw, "key": key}).encode("utf-8"),
+                        {"kind": "attempt-name", "ttl": None, "source": raw,
+                         "saved": now}, log, evict=False)
+
+
+def apply_cached(key: str, source: str, outdir: Path, log=print) -> Result:
+    """Deliver cached source bytes on a human's say-so: the search and the
+    version gates are skipped because a person just listened.
+
+    `key` is the song key of the ledger the panel was showing and `source` the
+    blob key of one attempt in it; both are RE-READ here rather than trusted from
+    the request, and the source must be one the recorded run actually attempted -
+    this is not a general "encode any blob" endpoint. What still runs: the probe,
+    the transcode and the output re-verify, because whoever picked the audio the
+    delivered file still has to meet the spec. What does not: discovery, the
+    search, the MusicBrainz length anchor, the AcoustID attribution and live veto,
+    the LLM version gate. The DELIVERY store is not written either: the tuner
+    keeps its own verdict, so the next automatic tune of that name re-decides
+    exactly as it did (a human's pick is a library decision, not new evidence
+    about the recording), and re-applying it costs one ffmpeg pass and no fetch,
+    because the source bytes are still cached."""
+    ledger = attempts_by_key(key)
+    if ledger is None:
+        raise TuneError(f"no attempt ledger for song key {key[:12]}")
+    row = next((a for a in ledger.get("attempts") or []
+                if isinstance(a, dict) and a.get("key") == source), None)
+    if row is None:
+        raise TuneError("that source is not one the recorded run attempted")
+    target = Target(str(ledger.get("artist") or ""),
+                    str(ledger.get("title") or ""),
+                    year=str(ledger.get("year") or ""))
+    if not target.artist or not target.title:
+        raise TuneError("the ledger entry carries no song identity")
+    got = source_blob(source)
+    if got is None:
+        raise TuneError("those source bytes are no longer cached - re-tune first")
+    blob, meta = got
+    name = str(meta.get("name") or row.get("file") or "")
+    log(f"[1/3] human pick: {name or row.get('title') or source[:12]} from "
+        f"{row.get('uploader') or row.get('source') or '?'} "
+        f"({blob.stat().st_size // (1024 * 1024)} MB)")
+    log(f"      overruling: {row.get('gate') or 'delivered'} - "
+        f"{row.get('why') or 'this is the copy the run delivered'}")
+    tmp = Path(tempfile.mkdtemp(prefix="tunester-apply-"))
+    try:
+        src = _cache_hydrate(blob, meta, tmp, log)
+        if src is None:
+            raise TuneError("could not read the cached source")
+        info = probe(src)
+        if not info:
+            raise TuneError("cached source has no decodable audio stream")
+        log(f"      probed: {info['duration']:.0f}s, {info['sample_rate']} Hz, "
+            f"{info['channels']} ch")
+        # The outdir is this function's to create: `tune` makes it during
+        # discovery, but an override runs with no discovery at all, and the HTTP
+        # server only makes the one it was started with.
+        try:
+            outdir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise TuneError(f"cannot create output dir {outdir}: {e}")
+        dst = outdir / target_filename(target)
+        log("[2/3] transcode -> MP3 160 kbps CBR / 44.1 kHz / stereo")
+        transcode(src, dst, target)
+        problems = check_output(dst, info["duration"])
+        if problems:
+            dst.unlink(missing_ok=True)
+            raise TuneError("; ".join(problems))
+        out_info = probe(dst) or {}
+        log(f"[3/3] done -> {dst}")
+        return Result(target.artist, target.title, target.year,
+                      str(row.get("source") or ""),
+                      str(row.get("url") or meta.get("url") or ""), dst,
+                      "manual", out_info.get("duration", 0.0))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 DELIVERY_NAME_RE = re.compile(
     r"^(?P<artist>.+) - (?P<title>.+?)(?: \((?P<year>\d{4})\))?\.mp3$")
 
@@ -3310,9 +3655,20 @@ def _acoustid_objection(ident: dict, target: Target,
 
 def verify_download(path: Path, cand: Candidate, target: Target,
                     llm: LLM, use_llm: bool, log,
-                    file_name: str = "") -> tuple[bool, str, str]:
+                    file_name: str = "", facts: dict | None = None
+                    ) -> tuple[bool, str, str]:
     """(ok, gate, reason). gate: 'probe' | 'duration' | 'acoustid' | 'llm'
-    | 'filter-only'."""
+    | 'filter-only'.
+
+    Pass a dict as `facts` to collect WHY this candidate was judged the way it
+    was - the probed length, the anchor it was measured against and where that
+    came from, the fingerprint verdict, the LLM's own answer - for the attempt
+    ledger a human reads before overruling a gate. Filled on the way out, so a
+    REJECTED candidate records the facts that rejected it; never read back by
+    anything in the pipeline."""
+    def _fact(k: str, v) -> None:
+        if facts is not None:
+            facts[k] = v
     info = probe(path)
     if not info:
         return False, "probe", "no decodable audio stream"
@@ -3322,6 +3678,7 @@ def verify_download(path: Path, cand: Candidate, target: Target,
         return False, "probe", (
             f"truncated: {info['duration']:.0f}s of {cand.duration:.0f}s "
             "(preview or partial upload)")
+    _fact("duration", info["duration"])
     # Duration anchor: the length the target STUDIO recording is expected
     # to have, applied to EVERY candidate - not only self-report-free
     # ones. An archive.org concert taper carries its OWN tracklen, so
@@ -3339,6 +3696,8 @@ def verify_download(path: Path, cand: Candidate, target: Target,
         expect = target.mb_duration or _consensus_duration(
             target.artist, target.title, log)
         why = "MusicBrainz/other sources"
+    _fact("anchor", expect or None)
+    _fact("anchor_from", why)
     # Objective facts the LLM cannot see, recorded here for the version
     # veto below: whether the length agrees with the studio anchor, and
     # (set in the AcoustID block) whether the fingerprint proves a clean
@@ -3349,6 +3708,7 @@ def verify_download(path: Path, cand: Candidate, target: Target,
             f"{info['duration']:.0f}s vs ~{expect:.0f}s per {why}")
     studio_confirmed = False
     ident = _acoustid_identify(path, target, log)
+    _fact("acoustid", _acoustid_brief(ident))
     if ident is None:
         log("        acoustid: unavailable - gate skipped")
     else:
@@ -3399,9 +3759,12 @@ def verify_download(path: Path, cand: Candidate, target: Target,
     try:
         d = llm.chat_json(VERIFY_SYSTEM, user)
     except LLMError as e:
+        _fact("llm", {"error": str(e)[:200]})
         log(f"        LLM gate unavailable ({e}); proceeding filter-only")
         return True, "filter-only", ""
     version = str(d.get("version") or "unknown")
+    _fact("llm", {"version": version, "match": bool(d.get("match")),
+                  "reason": str(d.get("reason") or "")[:400]})
     # A 'live' claim is the one veto an objective fingerprint can refute,
     # and it is checked BEFORE the match flag: the QC prompt tells the
     # model to answer "match=false AND version=live" for a live album, so
@@ -3487,7 +3850,8 @@ def target_filename(target: Target) -> str:
 
 
 def _try_candidates(cands, tmp: Path, cookies, target: Target, llm, opts,
-                    dst: Path, log, tried: set[str]) -> Result | None:
+                    dst: Path, log, tried: set[str],
+                    runlog: RunLog | None = None) -> Result | None:
     """Download -> verify -> transcode each candidate in order; return the
     first Result that survives every gate, or None when none does.
 
@@ -3497,22 +3861,55 @@ def _try_candidates(cands, tmp: Path, cookies, target: Target, llm, opts,
     output check is dropped and the next one tried: the search ends only at
     the first copy that passes the gates, never at the first name match
     (a confident match is a verified file, not a title that looked right).
+
+    With a `runlog`, each candidate that was FETCHED (every one, including the
+    ones that died at a gate) is recorded in it with the verdict that decided
+    it. A candidate opens its own `lookups.record_scope`, so the provenance of
+    the fingerprint / length / LLM answers is attached to the release they
+    judged rather than to the run: the panel shows the evidence per copy, not a
+    pile of lookups whose subject is guesswork.
     """
     for cand in cands:
         tried.add(cand.url)
+        row = {"source": cand.source, "uploader": cand.uploader,
+               "title": cand.title, "url": cand.url, "file": "",
+               "release": cand.release or None,
+               "posted": cand.posted or None,
+               "reported": cand.duration or None}
+        own: list = []
+
+        def _note(result: str, gate: str, why: str,
+                  facts: dict | None = None) -> None:
+            if runlog is None:
+                return
+            row.update(facts or {})
+            runlog.note(row, cand, own, result, gate, why)
+        row["store"] = "source"  # where the audition bytes live (see `source_blob`)
+
         log(f"      try: {cand.title!r} <- {cand.uploader or '?'}")
-        try:
-            got = download(cand, tmp, cookies, target, log, opts.use_cache)
-        except Exception as e:
-            log(f"      download failed: {e}")
-            continue
-        if got is None:
-            continue
-        path, fname = got
-        ok, gate, why = verify_download(path, cand, target, llm,
-                                        opts.use_llm, log, fname)
+        with lookups.record_scope(own):
+            try:
+                got = download(cand, tmp, cookies, target, log, opts.use_cache)
+            except Exception as e:
+                log(f"      download failed: {e}")
+                _note("failed", "download", str(e)[:300])
+                continue
+            if got is None:
+                # Not a fetch error: the source refused to serve a whole track
+                # (preview-only upload, truncated, precheck failure). Worth a
+                # row - "this release never fetches" is a fact about it.
+                log("      nothing usable from that source")
+                _note("failed", "fetch", "the source served no usable audio")
+                continue
+            path, fname = got
+            row["file"] = fname
+            facts: dict = {}
+            ok, gate, why = verify_download(path, cand, target, llm,
+                                            opts.use_llm, log, fname,
+                                            facts=facts)
         if not ok:
             log(f"      REJECTED [{gate}]: {why}")
+            _note("rejected", gate, why, facts)
             path.unlink(missing_ok=True)
             continue
         log(f"[3/5] verified uncensored studio recording [{gate}]")
@@ -3521,12 +3918,14 @@ def _try_candidates(cands, tmp: Path, cookies, target: Target, llm, opts,
             transcode(path, dst, target)
         except TuneError as e:
             log(f"      {e}")
+            _note("failed", "transcode", str(e)[:300], facts)
             path.unlink(missing_ok=True)
             continue
         info = probe(path) or {}
         problems = check_output(dst, info.get("duration", 0.0))
         if problems:
             log("      " + "; ".join(problems))
+            _note("failed", "output", "; ".join(problems)[:300], facts)
             dst.unlink(missing_ok=True)
             path.unlink(missing_ok=True)
             continue
@@ -3538,6 +3937,10 @@ def _try_candidates(cands, tmp: Path, cookies, target: Target, llm, opts,
             # this song name resolve to", which no pre-gate fetch could know.
             _delivery_put(dst, target, cand.source, cand.url, log)
         out_info = probe(dst) or {}
+        # The reason travels with a pass too: "delivered [acoustid]" means
+        # nothing to a human weighing an overrule until the row also says WHY that
+        # gate accepted (the fingerprint + anchor note below).
+        _note("delivered", gate, why, facts)
         log(f"[5/5] done -> {dst}")
         return Result(target.artist, target.title,
                       target.cd_year or target.year,
@@ -3559,10 +3962,36 @@ def tune(raw: str, opts: Options | None = None, llm: LLM | None = None,
 
 
 def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
+    """One run, plus its attempt ledger (see `_attempts_put`).
+
+    The ledger is written on EVERY exit - the delivery, the honest "nothing
+    verified", and a death partway through - because the run a human needs to
+    read is the one that delivered nothing, and even a partial record of how far
+    it got is worth reading. The `record_scope` opened here is the RUN-level
+    sink: it collects the provenance of every answer looked up OUTSIDE one
+    candidate's verification (discovery's pins and MusicBrainz lookups, each
+    source's search, the compilation browse, the manifest sweep). Each candidate
+    run swaps in a nested sink of its own (`_try_candidates`), so per-copy
+    evidence is never mixed into the run's."""
+    runlog = RunLog(raw=raw, started=time.time())
+    try:
+        with lookups.record_scope(runlog.answers):
+            got = _tune_body(raw, opts, llm, log, runlog)
+    except BaseException as e:  # the ledger first, then the caller's error
+        runlog.record("failed", str(e), log)
+        raise
+    runlog.record("delivered", "", log)
+    return got
+
+
+def _tune_body(raw: str, opts: Options, llm: LLM, log,
+               runlog: RunLog) -> Result:
+    """The search itself; `runlog` collects what it fetched and judged."""
     cookies = find_cookies(opts.cookies)
 
     log(f"[1/5] discover: {raw!r}")
     target = discover(raw, llm, opts.use_llm, log)
+    runlog.target = target
     tag_year = target.cd_year or target.year
     log(f"      -> {target.artist} - {target.title}"
         + (f" ({tag_year})" if tag_year else " (year unknown)")
@@ -3588,6 +4017,26 @@ def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
                 f"in the store - no search, no fetch, no transcode")
             log(f"      from {meta.get('source') or 'a previous run'}: "
                 f"{meta.get('url') or ''}")
+            # A cache hit IS an evidence-backed verdict - this box found,
+            # fingerprint-checked and encoded this song once - so it gets a
+            # ledger row too, carrying the provenance of this hit's re-checks
+            # (the fingerprint AcoustID answer, the anchor lookup): what the
+            # panel shows for a tuned track is the copy that is in the store and
+            # the day its identification was answered, not just "cached".
+            held = delivery_blob(_delivery_key(target))
+            runlog.attempts.append({
+                "source": str(meta.get("source") or ""),
+                "uploader": "", "title": "the copy already in the store",
+                "url": str(meta.get("url") or ""),
+                "file": str(meta.get("name") or ""), "release": None,
+                "posted": None, "reported": None,
+                "store": "delivery", "key": _delivery_key(target),
+                "ext": "mp3",
+                "bytes": held[0].stat().st_size if held else None,
+                "result": "delivered", "gate": "cache", "why": None,
+                "duration": dur,
+                "answers": _answers_brief(runlog.answers),
+            })
             log(f"[5/5] done -> {dst}")
             return Result(target.artist, target.title,
                           str(meta.get("year") or tag_year),
@@ -3599,6 +4048,7 @@ def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
     # Every release URL this run actually attempted; the last-resort
     # compilation scan never re-fetches one of these.
     tried: set[str] = set()
+    runlog.attempts = []      # a cache miss searched; the rows are the search's
 
     try:
         for src in sources:
@@ -3628,7 +4078,7 @@ def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
             if not usable:
                 continue
             got = _try_candidates(usable[:TRIALS_PER_SOURCE], tmp, cookies,
-                                  target, llm, opts, dst, log, tried)
+                                  target, llm, opts, dst, log, tried, runlog)
             if got is not None:
                 return got
         if any(s.kind == "nzb" for s in sources) and nzb_configured():
@@ -3641,7 +4091,7 @@ def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
                 "compilation that contains the song")
             comp = _nzb_comp_cands(target, tried, log)
             got = _try_candidates(comp[:TRIALS_PER_SOURCE], tmp, cookies,
-                                  target, llm, opts, dst, log, tried)
+                                  target, llm, opts, dst, log, tried, runlog)
             if got is not None:
                 return got
             # The artist browse reaches only releases nzb.life indexes under
@@ -3652,7 +4102,7 @@ def _tune(raw: str, opts: Options, llm: LLM, log) -> Result:
                 "for a release whose file names carry the song")
             swept = _nzb_cached_cands(target, tried, log)
             got = _try_candidates(swept[:TRIALS_PER_SOURCE], tmp, cookies,
-                                  target, llm, opts, dst, log, tried)
+                                  target, llm, opts, dst, log, tried, runlog)
             if got is not None:
                 return got
         raise TuneError("all sources exhausted - no verified uncensored copy found",

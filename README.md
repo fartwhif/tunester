@@ -201,8 +201,12 @@ only one.
 |---|---|
 | `POST /api/tune` | `{"name": "Artist - Title"}` → `202 {"id": "…"}`; bad/missing name → `400` |
 | `GET /api/job/{id}` | the job: `status` (`running`/`done`/`error`/`cancelled`), `log`, and on success `file`/`filename`/`artist`/`title`/`year`; on failure `error` plus the discovered `artist`/`title`/`year` (discovery can succeed with no deliverable file) |
-| `GET /api/jobs` | every job, newest first (`id`/`name`/`status`/`filename`/`error`) |
+| `GET /api/jobs` | every job, newest first (`id`/`name`/`kind`/`status`/`filename`/`error`) |
 | `GET /api/dl/{id}` | the finished MP3 (`audio/mpeg` attachment); `404` while unfinished, `410` if the file was removed |
+| `GET /api/attempts?name=<name>` | the attempt ledger of the LAST run for that name: the song identity, the length anchor, the run's outcome, and one row per release it fetched — where it came from, what was decided about it and why, and where each verdict's answer came from (a service, or this disk, and how old that answer is). `404` when no run has ever been recorded under it; `?key=<40-hex>` reads one by song key instead |
+| `GET /api/source/<40-hex>` | one candidate's cached source bytes in full (FLAC, a video container — whatever the gates heard, so a veto is judged on the audio that produced it). Honors a single `Range` (`206` + `Content-Range`; `416` when unsatisfiable), served `inline` under the name its source gave it; `404` when the cache no longer holds it |
+| `GET /api/delivery/<40-hex>` | the finished MP3 the reuse store holds for that song key, same Range behavior |
+| `POST /api/apply` | `{"key": "<song key>", "source": "<candidate blob key>", "name": "…"}` → `202 {"id": "…"}`: re-encode one candidate from that ledger and deliver it (`gate: "manual"`) WITHOUT writing the reuse store, so the next automatic tune of that song re-decides on its own evidence. Both keys must be 40-hex and the source must be a release the recorded run actually attempted; then poll `GET /api/job/{id}` and fetch `GET /api/dl/{id}` exactly as for a search |
 | `POST /api/clear` | cancels queued/running jobs and drops the job state (in-flight workers abort at their next log call; downloaded files stay on disk) |
 | `GET /api/health` | `{"ok": true}` |
 
@@ -227,8 +231,9 @@ to start — missing optional settings simply disable their feature.
 | `TUNESTER_LLM_TIMEOUT` / `_LOAD_WAIT` / `_FAILOVER_WAIT` / `_THINK_BUDGET` | `240` / `360` / `90` / `100` | per-request timeout, cold-start wait allowed for the last endpoint, budget for a hung non-final one, thinking-token budget |
 | `TUNESTER_ACOUSTID_KEY` | unset | enables the AcoustID content gate (free key at acoustid.org; needs `fpcalc`, shipped in the image); the gate also re-verifies every reuse-store hit and every `--seed-cache` file. `TUNESTER_ACOUSTID_MIN_CONF` (0.7) is the score at which a confident identification of a *different* recording — or of a live take of the target — rejects. `TUNESTER_ACOUSTID_REQUIRE` (1) decides whether zero coverage rejects when MusicBrainz catalogues the target; `=0` downgrades it to a warning |
 | `TUNESTER_OUTDIR` | `./downloads` | output directory (the container uses `/data`) |
-| `TUNESTER_CACHE` | `$XDG_CACHE_HOME/tunester` | cache root for every store: fetched source bytes, finished MP3s, API answers, NNTP sidecar text (`$HOME/.cache/tunester` when XDG is unset); the container uses the `tunester-cache` volume at `/cache` |
+| `TUNESTER_CACHE` | `$XDG_CACHE_HOME/tunester` | cache root for every store: fetched source bytes, finished MP3s, API answers, NNTP sidecar text, per-song attempt ledgers (`$HOME/.cache/tunester` when XDG is unset); the container uses the `tunester-cache` volume at `/cache` |
 | `TUNESTER_CACHE_MAX_MB` | `30720` | cap on the whole cache root; LRU entries are evicted first (a hit counts as use) |
+| `TUNESTER_ATTEMPTS` | `40` | how many attempt rows one song's ledger keeps. Nothing reads the ledger back, so this is a size guard only — it cannot change a verdict |
 | `TUNESTER_LOOKUP_TTL_HOURS` | `72` | how long a cached MusicBrainz / AcoustID / archive.org-metadata answer stays good; `0` turns the answer store off (live calls every time) |
 | `TUNESTER_SEARCH_TTL_MINUTES` | `60` | how long a cached nzb.life / archive.org / yt-dlp **listing** stays good; `0` turns that store off |
 | `TUNESTER_LLM_TTL_HOURS` | `168` | how long a cached model verdict (discovery pin, version gate) stays good; `0` turns the LLM store off. Keyed by endpoint + model id + prompt, so a model swap never reuses another model's answer |

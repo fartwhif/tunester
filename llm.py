@@ -187,8 +187,8 @@ class LLM:
         while True:
             ckey = _chat_key(ep.base_url, body["model"], max_tokens,
                              system, user)
-            cached = lookups.get(lookups.LLM_STORE, ckey,
-                                 lookups.lookup_ttl("llm"))
+            cached, _info = lookups.get_entry(lookups.LLM_STORE, ckey,
+                                              lookups.lookup_ttl("llm"), "llm")
             if cached is not None:
                 if self.log:
                     self.log("        lookup cache hit (llm)")
