@@ -88,6 +88,11 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("TUNESTER_DOWNLOAD_TIMEOUT", "900"))
 ACOUSTID_KEY = os.environ.get("TUNESTER_ACOUSTID_KEY", "")
 ACOUSTID_HOST = os.environ.get("TUNESTER_ACOUSTID_HOST", "api.acoustid.org")
 ACOUSTID_MIN_CONF = float(os.environ.get("TUNESTER_ACOUSTID_MIN_CONF", "0.7"))
+# The duration gate's slack around the anchor, as a FRACTION of the anchor:
+# a candidate must land within +/-30% of the expected studio length. Owner's
+# call 2026-12-21 (was a flat +/-15 s, which vetoed legitimate long-form
+# cuts - extended album versions, live-ish edits - of short songs).
+DURATION_TOL_FRAC = 0.30
 ACOUSTID_REQUIRE = os.environ.get(
     "TUNESTER_ACOUSTID_REQUIRE", "1").strip().lower() not in (
     "0", "false", "no", "off")
@@ -1678,7 +1683,8 @@ def _delivery_get(target: Target, outdir: Path,
     problems = check_output(part, 0.0)
     dur = (probe(part) or {}).get("duration", 0.0)
     wrong_cut = (not problems and target.mb_duration and dur
-                 and abs(dur - target.mb_duration) > 15.0)
+                 and abs(dur - target.mb_duration)
+                 > DURATION_TOL_FRAC * target.mb_duration)
     if problems or wrong_cut:
         log("        cached delivery rejected - re-tuning: "
             + ("; ".join(problems) if problems
@@ -3702,8 +3708,9 @@ def verify_download(path: Path, cand: Candidate, target: Target,
     # veto below: whether the length agrees with the studio anchor, and
     # (set in the AcoustID block) whether the fingerprint proves a clean
     # match to the studio recording rather than a live take.
-    anchored = bool(expect and abs(info["duration"] - expect) <= 15.0)
-    if expect and abs(info["duration"] - expect) > 15.0:
+    anchored = bool(expect and abs(info["duration"] - expect)
+                    <= DURATION_TOL_FRAC * expect)
+    if expect and abs(info["duration"] - expect) > DURATION_TOL_FRAC * expect:
         return False, "duration", (
             f"{info['duration']:.0f}s vs ~{expect:.0f}s per {why}")
     studio_confirmed = False

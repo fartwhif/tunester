@@ -37,7 +37,7 @@ entry (`_cache_write`):
   in the sidecar and drives the file name: on a hit the **stored** name is
   used (`_delivery_name`), so file name and ID3 date always agree. Hit =
   search/fetch/gates/transcode all skipped; the copy is verified by
-  `check_output`, the ±15 s comparison against this run's `mb_duration`
+  `check_output`, the ±30% comparison against this run's `mb_duration`
   anchor, AND the full AcoustID objection rules (2026-11-11, see the
   re-verification note below) before it lands (a same-title entry that is
   a different cut is a miss, not a substitution; `Result.gate == "cache"`).
@@ -56,7 +56,7 @@ entry (`_cache_write`):
   the same entry for the album cut AND for the recording MB titles
   `Dark Horse (feat. Juicy J)` — the first-verified variant serves
   both. The 2026-11-11 AcoustID re-verification on hits (fingerprint
-  objection + the ±15 s anchor comparison above) is what keeps a
+  objection + the ±30% anchor comparison above) is what keeps a
   wrong-variant hit from being delivered as-is. Residual known limit:
   a parenthetical **subtitle** the ladder confirms or peels
   differently run to run (MB unreachable) — "I Wanna Dance with
@@ -383,7 +383,7 @@ hit (`_delivery_get`), seed (`seed_cache`):
   score tie, the veto fires only when NO studio-titled attribution scores
   the same as the live one — a genuine live take keeps its veto (its own
   cluster outranks the studio match), and where duration is gated it
-  fails the ±15 s anchor before the fingerprint even runs.
+  fails the ±30% anchor before the fingerprint even runs.
 - `matched` at any other conf → pass, logged "studio/live not proven"
   (and it does NOT set `studio_confirmed`, so the LLM's invented "live"
   veto is not overruled on a weak match).
@@ -1057,7 +1057,7 @@ delivered files proved four distinct leaks, each needing its own fix:
   Live, mirroring `make_bad_filter`. Verified 0/15 mismatches on the live
   Boingo items + a "Live"-band control. The item title is also passed to
   the gate as `source_collection` so a same-length taper the classifier
-  misses (Skin is within the 15 s anchor tolerance of its 283 s target) is
+  misses (Skin is within the ±30% anchor tolerance of its 283 s target) is
   still refused.
 - The duration anchor ran only for candidates WITHOUT a self-reported
   length (`if not cand.duration`), i.e. nzb IDs alone; an archive file
